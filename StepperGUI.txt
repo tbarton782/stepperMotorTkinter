@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""
+Stepper Motor Controller for Raspberry Pi
+Controls a 17HS19-2004S1 stepper motor using A4988 driver
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+import RPi.GPIO as GPIO
+import time
+import json
+import os
+from threading import Thread
+from queue import Queue
+
+# GPIO Pin Configuration for A4988
+STEP_PIN = 17  # GPIO pin connected to STEP on A4988
+DIR_PIN = 27   # GPIO pin connected to DIR on A4988
+ENABLE_PIN = 22  # GPIO pin connected to ENABLE on A4988 (optional)
+
+# Stepper motor specifications
+STEPS_PER_REVOLUTION = 200  # 17HS19-2004S1 is 1.8° per step (200 steps/rev)
+MICROSTEPS = 1  # Set based on A4988 MS1, MS2, MS3 pins configuration
+
+class StepperMotorController:
+    def __init__(self):
+        self.current_position = 0
+        self.positions_file = "flavor_positions.json"
+        self.setup_gpio()
+        self.load_positions()
+        
+    def setup_gpio(self):
+        """Initialize GPIO pins"""
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(STEP_PIN, GPIO.OUT)
+        GPIO.setup(DIR_PIN, GPIO.OUT)
+        GPIO.setup(ENABLE_PIN, GPIO.OUT)
+        GPIO.output(ENABLE_PIN, GPIO.LOW)  # Enable the driver
+        
+    def load_positions(self):
+        """Load saved positions from file"""
+        if os.path.exists(self.positions_file):
+            try:
+                with open(self.positions_file, 'r') as f:
+                    self.flavor_positions = json.load(f)
+            except:
+                self.flavor_positions = {
+                    "vanilla": 0,
+                    "banana": 400,
+                    "coffee": 800,
+                    "booger": 1200,
+                    "ear wax": 1600
+                }
+        else:
+            self.flavor_positions = {
+                "vanilla": 0,
+                "banana": 400,
+                "coffee": 800,
+                "booger": 1200,
+                "ear wax": 1600
+            }
+    
+    def save_positions(self):
+        """Save positions to file"""
+        with open(self.positions_file, 'w') as f:
+            json.dump(self.flavor_positions, f)
+    
+    def move_to_position(self, target_position, speed=0.001):
+        """Move stepper to target position"""
+        steps_to_move = target_position - self.current_position
+        
+        # Set direction
+        if steps_to_move > 0:
+            GPIO.output(DIR_PIN, GPIO.HIGH)
+        else:
+            GPIO.output(DIR_PIN, GPIO.LOW)
+            steps_to_move = abs(steps_to_move)
+        
+        # Move the motor
+        for _ in range(steps_to_move):
+            GPIO.output(STEP_PIN, GPIO.HIGH)
+            time.sleep(speed)
+            GPIO.output(STEP_PIN, GPIO.LOW)
+            time.sleep(speed)
+        
+        self.current_position = target_position
+    
+    def home_motor(self):
+        """Return motor to home position (0)"""
+        self.move_to_position(0)
+    
+    def cleanup(self):
+        """Clean up GPIO on exit"""
+        GPIO.output(ENABLE_PIN, GPIO.HIGH)  # Disable the driver
+        GPIO.cleanup()
+
+class StepperMotorGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Stepper Motor Flavor Controller")
+        self.root.geometry("800x600")
+        
+        self.motor = StepperMotorController()
+        self.sequence = []
+        self.running = False
+        self.command_queue = Queue()
+        
+        # Start worker thread for motor commands
+        self.worker_thread = Thread(target=self.motor_worker, daemon=True)
+        self.worker_thread.start()
+        
+        self.create_widgets()
+        self.update_position_displays()
+        
+        # Handle window closing
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+    
+    def create_widgets(self):
+        """Create all GUI widgets"""
+        # Main container
+        main_frame = ttk.Frame(self.root, padding="10")
+        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        
+        # Title
+        title = ttk.Label(main_frame, text="Stepper Motor Flavor Controller", 
+                         font=('Arial', 16, 'bold'))
+        title.grid(row=0, column=0, columnspan=3, pady=10)
+        
+        # Position Configuration Section
+        config_frame = ttk.LabelFrame(main_frame, text="Flavor Position Configuration", 
+                                     padding="10")
+        config_frame.grid(row=1, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=10)
+        
+        self.position_vars = {}
+        self.position_entries = {}
+        
+        flavors = ["vanilla", "banana", "coffee", "booger", "ear wax"]
+        colors = ["#F3E5AB", "#FFE135", "#6F4E37", "#7FB069", "#F4E409"]
+        
+        for i, (flavor, color) in enumerate(zip(flavors, colors)):
+            # Flavor label with color
+            label = ttk.Label(config_frame, text=flavor.title() + ":", 
+                            font=('Arial', 10, 'bold'))
+            label.grid(row=i, column=0, sticky=tk.W, pady=5)
+            
+            # Color indicator
+            color_label = tk.Label(config_frame, text="  ", bg=color, width=3)
+            color_label.grid(row=i, column=1, padx=5)
+            
+            # Position entry
+            self.position_vars[flavor] = tk.IntVar(value=self.motor.flavor_positions[flavor])
+            entry = ttk.Entry(config_frame, textvariable=self.position_vars[flavor], 
+                            width=10)
+            entry.grid(row=i, column=2, padx=5)
+            self.position_entries[flavor] = entry
+            
+            # Steps label
+            ttk.Label(config_frame, text="steps").grid(row=i, column=3, sticky=tk.W)
+            
+            # Go to position button
+            go_btn = ttk.Button(config_frame, text="Go To", 
+                              command=lambda f=flavor: self.go_to_flavor(f))
+            go_btn.grid(row=i, column=4, padx=5)
+        
+        # Save positions button
+        save_btn = ttk.Button(config_frame, text="Save All Positions", 
+                            command=self.save_positions)
+        save_btn.grid(row=len(flavors), column=0, columnspan=5, pady=10)
+        
+        # Sequence Builder Section
+        sequence_frame = ttk.LabelFrame(main_frame, text="Sequence Builder", 
+                                       padding="10")
+        sequence_frame.grid(row=2, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=10)
+        
+        # Flavor selection
+        ttk.Label(sequence_frame, text="Select Flavor:").grid(row=0, column=0, sticky=tk.W)
+        self.flavor_combo = ttk.Combobox(sequence_frame, values=flavors, 
+                                        state="readonly", width=15)
+        self.flavor_combo.grid(row=0, column=1, padx=5)
+        self.flavor_combo.set(flavors[0])
+        
+        add_btn = ttk.Button(sequence_frame, text="Add to Sequence", 
+                           command=self.add_to_sequence)
+        add_btn.grid(row=0, column=2, padx=5)
+        
+        clear_btn = ttk.Button(sequence_frame, text="Clear Sequence", 
+                             command=self.clear_sequence)
+        clear_btn.grid(row=0, column=3, padx=5)
+        
+        # Sequence display
+        ttk.Label(sequence_frame, text="Current Sequence:").grid(row=1, column=0, 
+                                                                sticky=tk.W, pady=10)
+        
+        self.sequence_listbox = tk.Listbox(sequence_frame, height=5, width=40)
+        self.sequence_listbox.grid(row=2, column=0, columnspan=4, pady=5)
+        
+        # Control buttons
+        control_frame = ttk.Frame(sequence_frame)
+        control_frame.grid(row=3, column=0, columnspan=4, pady=10)
+        
+        self.run_btn = ttk.Button(control_frame, text="Run Sequence", 
+                                 command=self.run_sequence)
+        self.run_btn.grid(row=0, column=0, padx=5)
+        
+        self.stop_btn = ttk.Button(control_frame, text="Stop", 
+                                  command=self.stop_sequence, state="disabled")
+        self.stop_btn.grid(row=0, column=1, padx=5)
+        
+        home_btn = ttk.Button(control_frame, text="Home Motor", 
+                            command=self.home_motor)
+        home_btn.grid(row=0, column=2, padx=5)
+        
+        # Status Section
+        status_frame = ttk.LabelFrame(main_frame, text="Status", padding="10")
+        status_frame.grid(row=3, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=10)
+        
+        self.status_label = ttk.Label(status_frame, text="Ready", 
+                                     font=('Arial', 10))
+        self.status_label.grid(row=0, column=0, sticky=tk.W)
+        
+        self.position_label = ttk.Label(status_frame, 
+                                       text=f"Current Position: {self.motor.current_position} steps", 
+                                       font=('Arial', 10))
+        self.position_label.grid(row=1, column=0, sticky=tk.W)
+    
+    def motor_worker(self):
+        """Worker thread to handle motor commands"""
+        while True:
+            command = self.command_queue.get()
+            if command is None:
+                break
+            
+            action = command.get('action')
+            
+            if action == 'move':
+                target = command.get('target')
+                self.motor.move_to_position(target)
+                self.root.after(0, self.update_position_displays)
+            elif action == 'sequence':
+                for flavor in command.get('sequence', []):
+                    if not self.running:
+                        break
+                    target = self.motor.flavor_positions[flavor]
+                    self.root.after(0, lambda f=flavor: self.update_status(f"Moving to {f.title()}..."))
+                    self.motor.move_to_position(target)
+                    self.root.after(0, self.update_position_displays)
+                    time.sleep(0.5)  # Pause between moves
+                self.root.after(0, self.sequence_complete)
+            elif action == 'home':
+                self.motor.home_motor()
+                self.root.after(0, self.update_position_displays)
+    
+    def add_to_sequence(self):
+        """Add selected flavor to sequence"""
+        if len(self.sequence) >= 5:
+            messagebox.showwarning("Sequence Full", 
+                                  "Maximum sequence length is 5 flavors!")
+            return
+        
+        flavor = self.flavor_combo.get()
+        self.sequence.append(flavor)
+        self.sequence_listbox.insert(tk.END, 
+                                    f"{len(self.sequence)}. {flavor.title()}")
+        self.update_status(f"Added {flavor.title()} to sequence")
+    
+    def clear_sequence(self):
+        """Clear the sequence"""
+        self.sequence = []
+        self.sequence_listbox.delete(0, tk.END)
+        self.update_status("Sequence cleared")
+    
+    def run_sequence(self):
+        """Run the programmed sequence"""
+        if not self.sequence:
+            messagebox.showwarning("Empty Sequence", 
+                                  "Please add at least one flavor to the sequence!")
+            return
+        
+        self.running = True
+        self.run_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.update_status("Running sequence...")
+        
+        self.command_queue.put({'action': 'sequence', 'sequence': self.sequence.copy()})
+    
+    def stop_sequence(self):
+        """Stop the running sequence"""
+        self.running = False
+        self.update_status("Sequence stopped")
+        self.run_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+    
+    def sequence_complete(self):
+        """Called when sequence is complete"""
+        self.running = False
+        self.run_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        self.update_status("Sequence complete!")
+    
+    def go_to_flavor(self, flavor):
+        """Move motor to specific flavor position"""
+        target = self.position_vars[flavor].get()
+        self.update_status(f"Moving to {flavor.title()} position...")
+        self.command_queue.put({'action': 'move', 'target': target})
+    
+    def home_motor(self):
+        """Send motor to home position"""
+        self.update_status("Homing motor...")
+        self.command_queue.put({'action': 'home'})
+    
+    def save_positions(self):
+        """Save all position values"""
+        for flavor, var in self.position_vars.items():
+            self.motor.flavor_positions[flavor] = var.get()
+        self.motor.save_positions()
+        self.update_status("Positions saved!")
+        messagebox.showinfo("Success", "All positions have been saved!")
+    
+    def update_status(self, message):
+        """Update status label"""
+        self.status_label.config(text=message)
+    
+    def update_position_displays(self):
+        """Update current position display"""
+        self.position_label.config(text=f"Current Position: {self.motor.current_position} steps")
+    
+    def on_closing(self):
+        """Handle window closing"""
+        self.running = False
+        self.command_queue.put(None)  # Signal worker thread to exit
+        self.motor.cleanup()
+        self.root.destroy()
+
+def main():
+    """Main entry point"""
+    root = tk.Tk()
+    app = StepperMotorGUI(root)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
